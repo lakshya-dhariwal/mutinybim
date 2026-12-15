@@ -167,7 +167,8 @@ async function approveInEditor(cookie: string, modelId: string, modelName: strin
     return network(url, { ...init, headers });
   });
   try {
-    const ui = render(createElement(ApprovalNotices, { modelId, modelName }));
+    const onSignedOut = jest.fn();
+    const ui = render(createElement(ApprovalNotices, { modelId, modelName, onSignedOut }));
     const button = await ui.findByRole("button", { name: "Approve" });
     expect(ui.getByRole("region", { name: "Waiting for your approval" }).textContent).toContain("to change this model");
     expect(ui.getByRole("link", { name: "See exactly what changes" }).getAttribute("href")).toBe(`/approvals/${requestId}`);
@@ -177,6 +178,7 @@ async function approveInEditor(cookie: string, modelId: string, modelName: strin
     // The disabled button contains a spinner while the answer is being sent. Wait for the notice itself to leave.
     await waitFor(() => expect(ui.queryByTestId("approval-notice")).toBeNull());
     expect(answers).toEqual(["decision=approve"]);
+    expect(onSignedOut).not.toHaveBeenCalled();
   } finally {
     cleanup();
     // React's scheduler can still hold a setImmediate task that reads `window`.

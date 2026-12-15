@@ -80,6 +80,8 @@ export interface AssistantToolsOptions {
   readonly approvals: ApprovalBook;
   readonly landNotePublication?: (item: PendingApproval, person: UserRow) => Promise<LandingOutcome | null>;
   readonly attach: AttachModel;
+  /** Retain work that may outlive the HTTP response until app shutdown drains it. */
+  readonly track?: (work: Promise<unknown>) => void;
   /** Does the verified person hold edit rights on this exact copy? Null when they cannot read it. */
   readonly canEditCopy?: (personId: string, modelId: string, base: ModelAccess) => Promise<{ readonly canWrite: boolean; readonly name: string } | null>;
   readonly keepCopyExportBasis?: (modelId: string, revision: number) => Promise<boolean>;
@@ -374,6 +376,11 @@ export function createAssistantTools(options: AssistantToolsOptions): AssistantT
   const registrations = new Map<string, { count: number; until: number }>();
   let closing = false;
 
+  function track<T>(work: Promise<T>): Promise<T> {
+    options.track?.(work);
+    return work;
+  }
+
   async function accessToCopy(personId: string, modelId: string): Promise<{ readonly model: ModelRow; readonly access: ModelAccess } | null> {
     const found = await db.accessTo(personId, baseModelOf(modelId));
     if (!found || !parseBranchModelId(modelId) || !options.canEditCopy) return found;
@@ -383,13 +390,14 @@ export function createAssistantTools(options: AssistantToolsOptions): AssistantT
   }
 
   const sweep = setInterval(() => {
-    void (async () => {
+    if (closing) return;
+    void track((async () => {
       const cutoff = Date.now() - SESSION_IDLE_MS;
       for (const [id, s] of sessions) {
-        if (s.lastSeen < cutoff || !(await db.assistantGrantExists(s.grantId))) void closeSession(id);
+        if (s.lastSeen < cutoff || !(await db.assistantGrantExists(s.grantId))) await closeSession(id);
       }
       await db.deleteAssistantSessionsBefore(Date.now() - SESSION_KEEP_MS);
-    })().catch((err: unknown) => console.error("[mutinybim-web] assistant session sweep failed", { err }));
+    })().catch((err: unknown) => console.error("[mutinybim-web] assistant session sweep failed", { err })));
   }, 60_000);
   sweep.unref();
 
@@ -410,27 +418,25 @@ export function createAssistantTools(options: AssistantToolsOptions): AssistantT
     const socketFactory: AgentSocketFactory = (url, handlers) => {
       const modelId = new URL(url).searchParams.get("model");
       let closed = false;
+      let queue: Promise<void> = Promise.resolve();
+      function leave(reason: string): void {
+        if (closed) return;
+        closed = true;
+        queue = track(queue.then(() => attachment.leave()).catch((err: unknown) => console.error("[mutinybim-web] leaving a model failed", { err })));
+        handlers.onClose(reason);
+      }
       const attachment = options.attach(person, actorId, modelId, {
         // Delivered on a later turn, as a socket would: the session never receives inside its own send.
         send: (data) => void setTimeout(() => !closed && handlers.onMessage(data), 0),
-        close: (_code, reason) => {
-          if (closed) return;
-          closed = true;
-          handlers.onClose(reason);
-        },
+        close: (_code, reason) => leave(reason),
       });
-      let queue: Promise<void> = Promise.resolve();
       setTimeout(() => !closed && handlers.onOpen(), 0);
       return {
         send: (data) => {
-          queue = queue.then(() => attachment.receive(data)).catch((err: unknown) => console.error("[mutinybim-web] an assistant's model message failed", { err }));
-        },
-        close: () => {
           if (closed) return;
-          closed = true;
-          queue = queue.then(() => attachment.leave()).catch((err: unknown) => console.error("[mutinybim-web] leaving a model failed", { err }));
-          handlers.onClose("closed");
+          queue = track(queue.then(() => attachment.receive(data)).catch((err: unknown) => console.error("[mutinybim-web] an assistant's model message failed", { err })));
         },
+        close: () => leave("closed"),
       };
     };
     return {
@@ -843,13 +849,16 @@ export function createAssistantTools(options: AssistantToolsOptions): AssistantT
           throw err;
         }
       };
-      return (async (args: unknown, extra: unknown) => {
+      // The SDK hands back an event stream before the actual tool finishes.
+      const run = async (args: unknown, extra: unknown) => {
+        if (closing) throw new Error("The server is restarting. Please reconnect.");
         const given = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : null;
         const asked = given && typeof given.model_id === "string" ? given.model_id.trim().toLowerCase() : null;
         if (asked !== LIST_MODELS_WORD) return inner(args, extra);
         const linkedNow = await linkedLine(person);
         return { content: [{ type: "text" as const, text: `${await modelsLine(person)}${linkedNow ? ` ${linkedNow}` : ""} Call again with one of these model ids. New models are made under My models at ${origin}/models.` }] };
-      }) as never;
+      };
+      return (args: unknown, extra: unknown) => track(run(args, extra));
     };
     const filesDir = path.join(options.dataDir, "assistant-files", person.id);
     // Sets go through the app's own store, which lists them on the model's Files page; everything else stays as local files.
@@ -879,13 +888,15 @@ export function createAssistantTools(options: AssistantToolsOptions): AssistantT
   function sessionTransport(id: () => string, live: { session: Session | null }): WebStandardStreamableHTTPServerTransport {
     const transport: WebStandardStreamableHTTPServerTransport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: id,
-      onsessioninitialized: (sessionId) => {
+      onsessioninitialized: async (sessionId) => {
+        // A restore or initialize admitted before shutdown can finish after close's session snapshot.
+        if (closing) { await transport.close(); return; }
         if (live.session) sessions.set(sessionId, live.session);
       },
       onsessionclosed: (sessionId) => {
         // The assistant ended the session itself: it won't come back.
         sessions.delete(sessionId);
-        void db.deleteAssistantSession(sessionId).catch((err: unknown) => console.error("[mutinybim-web] deleting an assistant session failed", { sessionId, err }));
+        void track(db.deleteAssistantSession(sessionId).catch((err: unknown) => console.error("[mutinybim-web] deleting an assistant session failed", { sessionId, err })));
       },
       enableDnsRebindingProtection: true,
       allowedHosts: [allowedHost],
@@ -1022,11 +1033,11 @@ export function createAssistantTools(options: AssistantToolsOptions): AssistantT
   }
 
   function endGrant(grantId: string): void {
-    for (const [id, s] of sessions) if (s.grantId === grantId) void closeSession(id);
+    for (const [id, s] of sessions) if (s.grantId === grantId) void track(closeSession(id));
   }
 
   function endUser(userId: string): void {
-    for (const [id, s] of sessions) if (s.userId === userId) void closeSession(id);
+    for (const [id, s] of sessions) if (s.userId === userId) void track(closeSession(id));
   }
 
   return {

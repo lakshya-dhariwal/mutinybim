@@ -45,7 +45,7 @@ import { markupBounds, markupToPrimitives } from "../annotation/markups";
 import { forEachPartitionMember, partitionMembers } from "../partition";
 import { displayContextOf, displayResolver, resolveTextStyle, type DisplayResolver } from "../organization/model";
 import { clipSegment } from "../reference";
-import { applyReferenceDisplay, resolveReferenceDisplay } from "../reference-display";
+import { applyReferenceDisplayForView, resolveReferenceDisplay } from "../reference-display";
 import { elementValues, elementsOfKind, recordsOfKinds } from "../store";
 import { DEFAULT_PARTITION, type BimElement, type Level, type ModelState, type Sheet, type Vec2, type ViewElement } from "../types";
 import { FaceIndex, cellFor, isoProjector, planProjector, projectSolid, projectSolidFaces, sectionProjector, splitHidden, type Face, type ProjEdge, type ProjectedSolid, type Projector } from "./projection";
@@ -68,9 +68,11 @@ import {
   type Tone,
 } from "./sheet";
 import { DEFAULT_PLAN_CROSSING_GAP_MM, breakPlanLineCrossings } from "./plan-crossings";
+import { buildStackedRunCalloutLines, computePlanRunLayout, type StackedRunGroup, type StackedRunLayout } from "./stacked-runs";
 import { expandStructuredTableBlocks, type SheetObstacleRect } from "./table-blocks";
 import { renderLegendBlockPrimitives } from "./legend-block";
 import { renderKeynotesBlockPrimitives } from "./keynote-block";
+import { renderSpecSheetBlock, renderSpecSheetBlockPrimitives } from "./spec-sheet";
 import type { SheetTableGraphics } from "./table-graphics";
 import { drawProfileView } from "./profile-view";
 
@@ -85,7 +87,7 @@ import { defaultTagStyleFor, drawDimension, drawTag, tagColumns, tagLines, type 
 import { PATTERN_DASH, categoryOf, drawDetailItem } from "../annotation/detailing";
 import type { SheetRevision } from "../documents";
 import type { RunFitting } from "../routing/types";
-import { PartLabelIndex, drawPartClearancesBatch, drawPartSymbol, drawRunFitting, drawRunSegment, isSingleLineRun, partPlanOutline, systemLine, type BatchedClearanceZone, type TextDrawStyle } from "./runs";
+import { PartLabelIndex, drawPartClearancesBatch, drawPartSymbol, drawRunFitting, drawRunSegment, isSingleLineRun, partPlanOutline, systemLine, type BatchedClearanceZone, type PartLabelBox, type TextDrawStyle } from "./runs";
 import { partClearances } from "../spatial";
 import { clearanceLabel } from "../part-model/clearance";
 import { flexPoints } from "../routing/flex";
@@ -1173,7 +1175,7 @@ function drawPlan(
     if (topZ !== undefined && Number.isFinite(maxRunNear)) {
       return topZ < maxRunNear - 1;
     }
-    if (el.host?.kind === "wall_face") return false;
+    if (el.host?.kind === "wall_face" || el.host?.kind === "linked_wall_face") return false;
     return (el.offsetMm ?? 0) < 2000 && (topZ === undefined || topZ < floor + 2200);
   };
   const drawPartList = (list: typeof deferredParts, occlude?: { readonly index: FaceIndex; readonly top: ReadonlyMap<string, number> }): number => {
@@ -1277,20 +1279,10 @@ function drawPlan(
   // Pre-compute 2D plan-only visual offsets for vertically stacked single-line runs
   // (keeps 3D geometry strictly as-installed while keeping overlapping lines legible on plans;
   // crossing breaks are applied uniformly on paper-space single-line primitives in `drawViewBody`).
-  const runOffsets = computePlanRunOffsets(model, view, frame, display, shownAs, candidates, ceiling, floor, reached);
-  const fittingOffsetOf = (f: RunFitting): Vec2 | undefined => {
-    if (f.host) {
-      const o = runOffsets.get(f.host.segmentId);
-      if (o) return o;
-    }
-    for (const pt of f.ports) {
-      if (pt.link) {
-        const o = runOffsets.get(pt.link.elementId);
-        if (o) return o;
-      }
-    }
-    return undefined;
-  };
+  const runLayout = computeViewRunLayout(model, view, frame, display, shownAs, candidates, ceiling, floor, reached);
+  const runOffsets = runLayout.offsets;
+  const stackedCalloutsOn = view.props?.stackedRunCallout === true && runsLabeled && runLayout.groups.length > 0;
+  const fittingOffsetOf = (f: RunFitting): Vec2 | undefined => runLayout.fittingOffsets.get(f.id);
   const floorUnderlay = ceiling && view.props?.showFloorUnderlay === true;
   const rcpCutZ = floor + (view.props?.cutHeightMm ?? 2743.2);
   const rcpBottomZ =
@@ -1467,8 +1459,9 @@ function drawPlan(
         break;
       }
       case "run_segment": {
-        const runLabelText = runsLabeled && !taggedHere.has(el.id) ? autoRunLabel(model, el) : undefined;
-        const label = runsLabeled && !taggedHere.has(el.id)
+        const suppressIndividualLabel = stackedCalloutsOn && runLayout.groupedSegmentIds.has(el.id);
+        const runLabelText = runsLabeled && !suppressIndividualLabel && !taggedHere.has(el.id) ? autoRunLabel(model, el) : undefined;
+        const label = runsLabeled && !suppressIndividualLabel && !taggedHere.has(el.id)
           ? (at: Vec2, text: string, size: number, anchor?: "start" | "middle" | "end", style?: TextDrawStyle) => {
               if (!inside(p, at)) return;
               p.tags.push({ elementId: el.id, ref: "centerline_mid", text, at: p.toPaper(at) });
@@ -1499,9 +1492,10 @@ function drawPlan(
           return isSingleLineRun(f.domain, f.ports[0]?.size ?? el.size, fDetail, fLook.singleLineBelowMm);
         };
         const displayOffset = runOffsets.get(el.id);
+        const endOffs = runLayout.endpointOffsets.get(el.id);
         const isSingleHorizontal = !el.flex && Math.hypot(el.end.x - el.start.x, el.end.y - el.start.y) >= 0.01 && isSingleLineRun(el.domain, el.size, effectiveDetail, look.singleLineBelowMm);
         if (planJunctions && Math.hypot(el.end.x - el.start.x, el.end.y - el.start.y) < 0.01) {
-          planJunctions.push(p.toPaper({ x: el.start.x, y: el.start.y }));
+          planJunctions.push(p.toPaper(displayOffset ? add({ x: el.start.x, y: el.start.y }, displayOffset) : { x: el.start.x, y: el.start.y }));
         }
         const segLine = isSingleHorizontal
           ? lineToned(ceiling ? "halftone" : tone, { group: el.systemId, elevationMm: (reached.get(el.id) ?? floor) + (el.start.z + el.end.z) / 2 })
@@ -1515,6 +1509,8 @@ function drawPlan(
           fittingIsSingleLine,
           circle: (c, r, pen) => circleIn(p, c, r, projectionPen(pen), tone),
           ...(displayOffset ? { displayOffset } : {}),
+          ...(endOffs?.start ? { startDisplayOffset: endOffs.start } : {}),
+          ...(endOffs?.end ? { endDisplayOffset: endOffs.end } : {}),
           ...(runLabelText ? { labelText: runLabelText } : {}),
           showInsulation: !runInsulationHidden(view),
           takenBoxes: takenPartBoxes,
@@ -1564,6 +1560,27 @@ function drawPlan(
   };
   const emitRunLabels = () => {
     for (const rl of pendingRunLabels) textIn(p, rl.at, rl.text, rl.size, rl.anchor, rl.tone, rl.style);
+    if (stackedCalloutsOn) {
+      // Seed explicit placed tags and inline service codes into `takenPartBoxes` so stacked callout frames never collide with them.
+      for (const item of documentIndex(model).itemsByOwner.get(view.id) ?? []) {
+        if (!item.tag || item.deleted || !item.points[0]) continue;
+        const pt = item.points[0];
+        const hw = 7 * frame.scale;
+        const hh = 2.6 * frame.scale;
+        takenPartBoxes.add({ min: { x: pt.x - hw, y: pt.y - hh }, max: { x: pt.x + hw, y: pt.y + hh } });
+      }
+      for (const t of pendingInline) {
+        const hw = (t.text.length * 0.4 * t.size + 1.2) * frame.scale;
+        const hh = (t.size * 0.75 + 0.8) * frame.scale;
+        takenPartBoxes.add({ min: { x: t.at.x - hw, y: t.at.y - hh }, max: { x: t.at.x + hw, y: t.at.y + hh } });
+      }
+      for (const rl of pendingRunLabels) {
+        const hw = (rl.text.length * 0.36 * rl.size + 1.0) * frame.scale;
+        const hh = (rl.size * 0.7 + 0.7) * frame.scale;
+        takenPartBoxes.add({ min: { x: rl.at.x - hw, y: rl.at.y - hh }, max: { x: rl.at.x + hw, y: rl.at.y + hh } });
+      }
+      drawStackedRunCallouts(model, p, frame.scale, runLayout.groups, takenPartBoxes, ceiling ? "halftone" : "ink");
+    }
   };
   if (!hidesEdges(style) && !fillsFaces(style)) {
     for (const l of pending) lineIn(p, l.a, l.b, l.pen, l.tone, l.dash, l.runMeta);
@@ -2919,7 +2936,7 @@ function drawViewBody(
   const clipRegion = clipId ? modelClipRegionFor(p, frame) : undefined;
   const refStart = prims.length;
   if (view.viewType === "floor_plan" || view.viewType === "ceiling_plan" || view.viewType === "section" || view.viewType === "elevation") {
-    const refs = backgrounds.flatMap((r) => applyReferenceDisplay(r, resolveReferenceDisplay(view.props?.references?.[r.plan.id], "drawing", "architecture")) ?? []);
+    const refs = backgrounds.flatMap((r) => applyReferenceDisplayForView(r, resolveReferenceDisplay(view.props?.references?.[r.plan.id], "drawing", "architecture"), view));
     if (refs.length > 0) drawReferenceLayers(prims, refs, p.min, p.max, p.toPaper);
   }
   const refEnd = prims.length;
@@ -3757,6 +3774,25 @@ function drawSheetItems(
           itemBounds[item.id] = { x: a.x, y: a.y, w: rendered.widthMm, h: rendered.heightMm };
           break;
         }
+        // A snapshot stores text only. Keep the structured layout when its
+        // content still matches, otherwise draw the issued wording below.
+        const issuedSpec = frozen?.[item.id];
+        if (item.block?.table?.kind === "spec_sheet" && (!issuedSpec || issuedSpec.text === renderSpecSheetBlock(item.block.table).text)) {
+          let maxRightXMm = sheetMaxRightX;
+          const specMaxY = a.y + (item.block.table.maxHeightMm ?? 260);
+          for (const obs of obstacles) {
+            if (obs.minX > a.x + 80 && obs.minY < specMaxY && obs.maxY > a.y - 5) {
+              maxRightXMm = Math.min(maxRightXMm, obs.minX - 6);
+            }
+          }
+          const rendered = renderSpecSheetBlockPrimitives(item, item.block.table, {
+            maxRightXMm,
+            ...(item.textSize !== undefined ? { textSizeMm: item.textSize } : {}),
+          });
+          prims.push(...rendered.primitives);
+          itemBounds[item.id] = { x: a.x, y: a.y, w: rendered.widthMm, h: rendered.heightMm };
+          break;
+        }
         const block = fieldBlockTextBlock(model, item, frozen ? { frozen } : {});
         if (block) {
           blocks.push(block);
@@ -3882,8 +3918,8 @@ export interface AutoPartMarkHit {
   readonly allowLeader?: boolean;
 }
 
-/** Shared stacked-run 2D visual offset calculation so `drawView` and `planAutoPartMarks` place run labels at the exact same coordinates. */
-function computePlanRunOffsets(
+/** Shared stacked-run 2D visual layout calculation so `drawView` and `planAutoPartMarks` stay byte-consistent. */
+function computeViewRunLayout(
   model: ModelState,
   view: ViewElement,
   frame: ViewFrame,
@@ -3893,69 +3929,127 @@ function computePlanRunOffsets(
   ceiling: boolean,
   floor: number,
   reached: ReadonlyMap<string, number>,
-): Map<string, Vec2> {
-  const runOffsets = new Map<string, Vec2>();
-  if (ceiling || view.props?.offsetStackedRuns === false) return runOffsets;
-  interface SingleRunInfo {
-    readonly el: Extract<BimElement, { kind: "run_segment" }>;
-    readonly a: Vec2;
-    readonly b: Vec2;
-    readonly u: Vec2;
-    readonly n: Vec2;
-    readonly len: number;
-    readonly z: number;
-  }
-  const singleRuns: SingleRunInfo[] = [];
-  for (const el of candidates) {
-    if (el.kind !== "run_segment" || el.flex) continue;
-    if (leftOutOfDisciplineView(view, el)) continue;
-    const dx = el.end.x - el.start.x;
-    const dy = el.end.y - el.start.y;
-    const len = Math.hypot(dx, dy);
-    if (len < 10) continue;
-    const look = elementLook(model, view, el);
-    if (!look.visible || !shownAs(el).visible) continue;
-    const effDetail = look.detailLevel ?? display.detail;
-    if (!isSingleLineRun(el.domain, el.size, effDetail, look.singleLineBelowMm)) continue;
-    const u = { x: dx / len, y: dy / len };
-    const n = { x: -u.y, y: u.x };
-    const z = (reached.get(el.id) ?? floor) + (el.start.z + el.end.z) / 2;
-    singleRuns.push({ el, a: { x: el.start.x, y: el.start.y }, b: { x: el.end.x, y: el.end.y }, u, n, len, z });
-  }
-  const offsetStepMm = 1.6 * frame.scale;
-  const stackTolMm = Math.max(85, 1.5 * frame.scale);
-  const assigned = new Set<string>();
-  for (let i = 0; i < singleRuns.length; i++) {
-    const r0 = singleRuns[i]!;
-    if (assigned.has(r0.el.id)) continue;
-    const group: SingleRunInfo[] = [r0];
-    for (let j = i + 1; j < singleRuns.length; j++) {
-      const r1 = singleRuns[j]!;
-      if (assigned.has(r1.el.id) || r1.el.systemId === r0.el.systemId) continue;
-      const dot = r0.u.x * r1.u.x + r0.u.y * r1.u.y;
-      if (Math.abs(dot) < 0.985) continue;
-      const perpDist = Math.abs((r1.a.x - r0.a.x) * r0.n.x + (r1.a.y - r0.a.y) * r0.n.y);
-      if (perpDist > stackTolMm) continue;
-      const t1a = (r1.a.x - r0.a.x) * r0.u.x + (r1.a.y - r0.a.y) * r0.u.y;
-      const t1b = (r1.b.x - r0.a.x) * r0.u.x + (r1.b.y - r0.a.y) * r0.u.y;
-      const lo = Math.max(0, Math.min(t1a, t1b));
-      const hi = Math.min(r0.len, Math.max(t1a, t1b));
-      if (hi - lo < 120) continue;
-      group.push(r1);
+): StackedRunLayout {
+  return computePlanRunLayout({
+    model,
+    scale: frame.scale,
+    detail: display.detail,
+    ceiling,
+    offsetStackedRuns: view.props?.offsetStackedRuns,
+    stackedRunSpacingMm: view.props?.stackedRunSpacingMm,
+    floor,
+    reached,
+    ownFloorOf: (el) => ownFloor(model, el, floor),
+    candidates,
+    isIncluded: (el) => !leftOutOfDisciplineView(view, el) && shownAs(el).visible,
+    lookOf: (el) => elementLook(model, view, el),
+  });
+}
+
+/**
+ * Draw combined multi-line callout boxes (leader + framed masked stack of
+ * `<size> <code> @ <elevation>`) for vertically stacked single-line run groups.
+ */
+function drawStackedRunCallouts(
+  model: ModelState,
+  p: Painter,
+  scaleMmPerPaperMm: number,
+  groups: readonly StackedRunGroup[],
+  taken: PartLabelIndex,
+  tone: Tone,
+): void {
+  const tagSz = Math.min(1.75, resolveTextStyle(model, "tag")?.textSizeMm ?? 1.75);
+  const lineStepMm = tagSz * 1.65 * scaleMmPerPaperMm;
+  const padX = 1.2 * scaleMmPerPaperMm;
+  const padY = 0.85 * scaleMmPerPaperMm;
+  const baseLead = 4.5 * scaleMmPerPaperMm;
+  const cropMargin = 0.8 * scaleMmPerPaperMm;
+
+  const boxFitsCrop = (box: PartLabelBox): boolean =>
+    inside(p, { x: box.min.x - cropMargin, y: box.min.y - cropMargin }) &&
+    inside(p, { x: box.max.x + cropMargin, y: box.max.y + cropMargin });
+
+  for (const group of groups) {
+    const lines = buildStackedRunCalloutLines(model, group);
+    if (lines.length === 0) continue;
+    const anchor = group.calloutAnchor;
+    if (!inside(p, anchor)) continue;
+
+    const maxChars = Math.max(...lines.map((l) => l.length));
+    const halfW = (maxChars * 0.34 * tagSz) * scaleMmPerPaperMm + padX;
+    const halfH = (lines.length * lineStepMm) / 2 + padY;
+
+    const boxAt = (c: Vec2): PartLabelBox => ({
+      min: { x: c.x - halfW, y: c.y - halfH },
+      max: { x: c.x + halfW, y: c.y + halfH },
+    });
+
+    const n = group.calloutNormal;
+    const u = group.axis;
+    const baseDist = baseLead + Math.abs(n.x) * halfW + Math.abs(n.y) * halfH;
+    const normalSteps = [0, 3.5, 7.5, 12, 18];
+    const axisSteps = [0, 0.75, -0.75, 1.5, -1.5, 2.4, -2.4, 3.4, -3.4];
+    const candidates: Vec2[] = [];
+    for (const ns of normalSteps) {
+      const d = baseDist + ns * scaleMmPerPaperMm;
+      for (const as of axisSteps) {
+        candidates.push(add(add(anchor, scale(n, d)), scale(u, as * halfW)));
+      }
     }
-    if (group.length > 1) {
-      group.sort((x, y) => y.z - x.z || x.el.systemId.localeCompare(y.el.systemId));
-      const slots = [0, 1, -1, 2, -2];
-      group.forEach((item, idx) => {
-        assigned.add(item.el.id);
-        const s = slots[idx] ?? idx;
-        if (s !== 0) {
-          runOffsets.set(item.el.id, { x: r0.n.x * s * offsetStepMm, y: r0.n.y * s * offsetStepMm });
-        }
-      });
+    for (const ns of [0, 4, 9]) {
+      const d = -(baseDist + ns * scaleMmPerPaperMm);
+      for (const as of [0, 0.9, -0.9, 1.8, -1.8]) {
+        candidates.push(add(add(anchor, scale(n, d)), scale(u, as * halfW)));
+      }
+    }
+
+    let chosen: Vec2 | null = null;
+    for (const c of candidates) {
+      const box = boxAt(c);
+      if (!boxFitsCrop(box)) continue;
+      if (!taken.overlaps(box)) {
+        chosen = c;
+        break;
+      }
+    }
+    if (!chosen) {
+      // Fallback: pick first candidate fully inside the view crop even in ultra-dense areas.
+      chosen = candidates.find((c) => boxFitsCrop(boxAt(c))) ?? candidates[0]!;
+    }
+    const chosenBox = boxAt(chosen);
+    taken.add(chosenBox);
+
+    // Leader from outermost stacked run to nearest edge of callout frame.
+    const edgePt: Vec2 = {
+      x: Math.max(chosenBox.min.x, Math.min(chosenBox.max.x, anchor.x)),
+      y: Math.max(chosenBox.min.y, Math.min(chosenBox.max.y, anchor.y)),
+    };
+    lineIn(p, anchor, edgePt, "thin", tone);
+    circleIn(p, anchor, 0.4 * scaleMmPerPaperMm, "thin", tone);
+
+    // Opaque white mask + crisp thin frame in paper coordinates.
+    const corners: readonly Vec2[] = [
+      { x: chosenBox.min.x, y: chosenBox.min.y },
+      { x: chosenBox.max.x, y: chosenBox.min.y },
+      { x: chosenBox.max.x, y: chosenBox.max.y },
+      { x: chosenBox.min.x, y: chosenBox.max.y },
+    ];
+    p.prims.push({ kind: "fill", points: corners.map((q) => p.toPaper(q)), grey: 1 });
+    for (let i = 0; i < 4; i++) {
+      lineIn(p, corners[i]!, corners[(i + 1) % 4]!, "thin", tone);
+    }
+
+    // Draw lines top-to-bottom (highest elevation first; model Y increases upward on plan).
+    for (let i = 0; i < lines.length; i++) {
+      const dy = ((lines.length - 1) / 2 - i) * lineStepMm;
+      const rowY = chosen.y + dy - tagSz * 0.35 * scaleMmPerPaperMm;
+      const member = group.members[i] ?? group.members[0];
+      if (member) {
+        p.tags.push({ elementId: member.el.id, ref: "centerline_mid", text: lines[i]!, at: p.toPaper({ x: chosen.x, y: rowY }) });
+      }
+      textIn(p, { x: chosen.x, y: rowY }, lines[i]!, tagSz, "middle", tone, { mask: false });
     }
   }
-  return runOffsets;
 }
 
 /**
@@ -3999,7 +4093,9 @@ export function planAutoPartMarks(model: ModelState, rawView: ViewElement, frame
     }
     markParts.push({ el, planSymbol: look.planSymbol, detail: look.detailLevel ?? display.detail });
   });
-  const runOffsets = computePlanRunOffsets(model, view, frame, display, shownAs, candidates, ceilingView, floor, reached);
+  const runLayout = computeViewRunLayout(model, view, frame, display, shownAs, candidates, ceilingView, floor, reached);
+  const runOffsets = runLayout.offsets;
+  const stackedCalloutsOn = view.props?.stackedRunCallout === true && runsLabeled && runLayout.groups.length > 0;
   const showCodes = view.props?.showLineCodes !== false;
   const hits: AutoPartMarkHit[] = [];
   const noop = () => {};
@@ -4029,11 +4125,13 @@ export function planAutoPartMarks(model: ModelState, rawView: ViewElement, frame
   if (runsLabeled) {
     for (const el of candidates) {
       if (el.kind !== "run_segment" || taggedHere.has(el.id) || leftOutOfDisciplineView(view, el)) continue;
+      if (stackedCalloutsOn && runLayout.groupedSegmentIds.has(el.id)) continue;
       const look = elementLook(model, view, el);
       if (!look.visible || !shownAs(el).visible) continue;
       const effectiveDetail = look.detailLevel ?? display.detail;
       const sys = systemLine(model, el.systemId);
       const displayOffset = runOffsets.get(el.id);
+      const endOffs = runLayout.endpointOffsets.get(el.id);
       const runTemplate: NonNullable<AutoPartMarkHit["template"]> = el.domain === "pipe" ? "pipe_size" : "auto";
       const runLabelText = autoRunLabel(model, el);
       drawRunSegment(
@@ -4047,6 +4145,8 @@ export function planAutoPartMarks(model: ModelState, rawView: ViewElement, frame
           singleLineBelowMm: look.singleLineBelowMm,
           ...(showCodes && sys.lineCode ? { lineCode: sys.lineCode } : {}),
           ...(displayOffset ? { displayOffset } : {}),
+          ...(endOffs?.start ? { startDisplayOffset: endOffs.start } : {}),
+          ...(endOffs?.end ? { endDisplayOffset: endOffs.end } : {}),
           ...(runLabelText ? { labelText: runLabelText } : {}),
           takenBoxes: taken,
           symbolScale: symScale,

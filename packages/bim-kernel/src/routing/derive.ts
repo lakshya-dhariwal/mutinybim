@@ -7,6 +7,7 @@ import { couplingRoleFor, endHasLoadPoint, isCouplerPart, loadPointLoads, loadPo
 import { loadPointLoad } from "../load-points/model";
 import { captureTree, flowForestOf, forestWith, setFlowForest, withOwn, type FlowTree } from "./flow-trees";
 import { hostedPoints, linksOf, samePoint } from "./geometry";
+import { segmentWidthAxis } from "./fittings/geometry";
 import { levelElevationOf } from "./levels-across";
 import { isGravity } from "./pipe/design";
 import type { RunFitting, RunPoint } from "./types";
@@ -208,7 +209,7 @@ export function rederiveHosted(elements: Readonly<Elements>, f: RunFitting): Run
   if (!f.host) return null;
   const host = elements[f.host.segmentId];
   if (!host || host.kind !== "run_segment") return null;
-  const at = hostedPoints(host, f.host.s, f.host.side, f.host.dir, f.host.face, f.host.t);
+  const at = hostedPoints(host, f.host.s, f.host.side, f.host.dir, f.host.face, f.host.t, f.host.dir ? segmentWidthAxis(elements, host) : undefined, f.host);
   const port = f.ports[0];
   // Inline accessories (valves, cleanouts) have no branch port: only their place on the pipe follows.
   if (!port) return samePt(f.position, at.onAxis) ? null : { ...f, position: at.onAxis };
