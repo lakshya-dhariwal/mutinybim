@@ -505,6 +505,8 @@ Every single edit a script may send with `ctx.edit`, read from the kernel's own 
 - viewId: string
 - name: string
 - camera?: { eye: { x: number; y: number; z: number }; target: { x: number; y: number; z: number }; up: { x: number; y: number; z: number }; fovDeg: number; orthoHeightMm: number }
+- lookFrom?: "south_west"|"south_east"|"north_west"|"north_east"|"south"|"north"|"east"|"west"|"top"
+- fovDeg?: number
 - projection?: "perspective"|"orthographic"
 - cropBox?: { center: { x: number; y: number; z: number }; halfSize: { x: number; y: number; z: number }; rotationDeg: number }
 - fit?: { elementIds?: string[]; region?: { min: {…}; max: {…} } }
@@ -1956,6 +1958,7 @@ Every single edit a script may send with `ctx.edit`, read from the kernel's own 
 - byMm?: number
 - toFittingId?: string
 - closeWith?: "auto"|"elbow"|"cap"
+- cap?: boolean
 
 ## undemolish_elements
 
