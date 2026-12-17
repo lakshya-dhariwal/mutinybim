@@ -7,7 +7,7 @@
  * sheets and the sheet really is not there, it still says it was not found.
  */
 import { DEFAULT_SETTINGS, SHEET_MARKUPS_FEATURE, executeCommand, withUpgradePolicy, type Command, type ModelState, type Revision } from "@permitzip/bim-kernel";
-import { defineScript, documents, runScript, sliceModel } from "../src/index";
+import { defineScript, documents, markups, runScript, sliceModel } from "../src/index";
 
 const FEATURES = [SHEET_MARKUPS_FEATURE] as const;
 
@@ -47,6 +47,23 @@ async function refusal(reads: { kinds?: string[]; ids?: string[]; levels?: boole
 }
 
 describe("documents.renderSheet by sheet number", () => {
+  it("gives markup readers the same sheet guidance without revealing another sheet", async () => {
+    const model = makeModel();
+    const script = defineScript({
+      kind: "layout",
+      reads: { kinds: ["drawing_item"] },
+      parameters: {},
+      run(ctx) {
+        markups.list(ctx, "M-999");
+      },
+    });
+    const slice = sliceModel(model, script.manifest.reads, [], FEATURES);
+    const message = await refusal({ kinds: ["drawing_item"] }, "M-999");
+    expect(message).toMatch(/"sheet" to reads\.kinds/);
+    expect(message).not.toContain("MECHANICAL PLAN");
+    await expect(runScript(script, { slice, values: {}, scriptHash: "markup-sheet-reads" })).rejects.toThrow(message!);
+  });
+
   it("names the reads to add when the script did not read sheets", async () => {
     const words = await refusal({ kinds: ["viewport", "view"] }, "M-101");
     expect(words).toMatch(/isn't in what this script reads/);
@@ -92,14 +109,14 @@ describe("documents.renderSheet by sheet number", () => {
     expect(words).toBe('Sheet "M-999" was not found.');
   });
 
-  it("renders the sheet when the script reads sheets", async () => {
+  it.each(["sheet-m101", " m-101 ", "mechanical plan"])("renders a sheet read by %s", async (ref) => {
     const model = makeModel();
     const script = defineScript({
       kind: "layout",
       reads: { kinds: ["sheet", "viewport", "view"] },
       parameters: {},
       run(ctx) {
-        documents.renderSheet(ctx, "M-101");
+        documents.renderSheet(ctx, ref);
       },
     });
     const output = await runScript(script, { slice: sliceModel(model, script.manifest.reads, [], FEATURES), values: {}, scriptHash: "sheet-reads-render" });
