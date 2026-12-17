@@ -411,7 +411,13 @@ function transitionBody(elements: Elements, f: RunFitting, rf: ResolvedFitting):
   const t = unit3(far.direction);
   const w = widthAxisFor(t, linkedWidthAxisOf(elements, f, far) ?? linkedWidthAxisOf(elements, f, near) ?? RISER_DEFAULT_WIDTH_AXIS);
   const h = unit3(cross3(t, w));
-  const start = near.position;
+  // What it joins may reach past the shared node: an elbow's take-off does. The body starts at
+  // that face, so neither body is drawn inside the other, and the far side carries the reach so
+  // the piece behind the transition is cut back by both.
+  const reachLink = near.link;
+  const reachElement = reachLink ? elements[reachLink.elementId] : undefined;
+  const reach = reachElement?.kind === "run_fitting" && reachLink ? (fittingBody(elements, reachElement).takeoffs[reachLink.port] ?? 0) : 0;
+  const start = reach > 0 ? add3(near.position, scale3(t, reach)) : near.position;
   const end = add3(add3(add3(start, scale3(t, shape.lengthMm)), scale3(w, shape.shiftW)), scale3(h, shape.shiftH));
   const rings = [ring(start, t, w, near.size), ring(end, t, w, far.size)];
   return {
@@ -419,7 +425,7 @@ function transitionBody(elements: Elements, f: RunFitting, rf: ResolvedFitting):
     tubes: [{ rings, faceted: true }],
     plates: [],
     faces: { [near.id]: { center: start, normal: near.direction, size: near.size }, [far.id]: { center: end, normal: far.direction, size: far.size } },
-    takeoffs: { [near.id]: 0, [far.id]: shape.lengthMm },
+    takeoffs: { [near.id]: 0, [far.id]: shape.lengthMm + reach },
     lengthMm: shape.lengthMm,
   };
 }
