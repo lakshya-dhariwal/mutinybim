@@ -7,7 +7,7 @@
  * transition, or the resized duct is drawn inside the elbow and a leg that is
  * really too short passes.
  */
-import { DEFAULT_SETTINGS, commandSchema, executeCommand, fittingBody, straightPiece, withUpgradePolicy, type ModelState, type RunFitting, type RunSegment } from "@permitzip/bim-kernel";
+import { DEFAULT_SETTINGS, asElementId, commandSchema, executeCommand, fittingBody, len3, portInfo, straightPiece, sub3, withUpgradePolicy, type ModelState, type RunFitting, type RunPoint, type RunSegment } from "@permitzip/bim-kernel";
 
 const FT = 304.8;
 const IN = 25.4;
@@ -21,14 +21,17 @@ function apply(model: ModelState, command: unknown): ModelState {
   return result.model;
 }
 
-const dist = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
+const dist = (a: RunPoint, b: RunPoint) => len3(sub3(a, b));
 
 describe("a transition added next to an elbow", () => {
-  it("starts at the elbow's face and keeps the resized leg out of the elbow", () => {
+  it.each([
+    ["horizontal", { x: 20 * FT, y: 20 * FT }],
+    ["vertical", { x: 20 * FT, y: 0, elevationMm: 20 * FT }],
+  ] as const)("keeps the %s leg out of the elbow", (_direction, end) => {
     let model = apply(EMPTY, { type: "create_level", levelId: "lvl-1", name: "Level 1", elevationMm: 0 });
     model = apply(model, {
       type: "route_run", idPrefix: "R", levelId: "lvl-1", domain: "duct", size: TRUNK, elevationMm: 10 * FT, system: SA,
-      points: [{ x: 0, y: 0 }, { x: 20 * FT, y: 0 }, { x: 20 * FT, y: 20 * FT }],
+      points: [{ x: 0, y: 0 }, { x: 20 * FT, y: 0 }, end],
     });
     model = apply(model, { type: "resize_stretch", idPrefix: "rs", segmentIds: ["R-s2"], size: { shape: "round", diameter: 8 * IN } });
 
@@ -45,8 +48,11 @@ describe("a transition added next to an elbow", () => {
     // The transition's body starts at that face, not at the corner.
     const transitionNear = transition.ports.find((p) => p.link?.elementId === elbow.id)!;
     const transitionFar = transition.ports.find((p) => p.id !== transitionNear.id)!;
-    const corner = { x: 20 * FT, y: 0 };
+    const corner = elbow.position;
     const transitionBody = fittingBody(model.elements, transition);
+    if (transitionBody.lengthMm === undefined) throw new Error("missing transition length");
+    const elbowFace = fittingBody(model.elements, elbow).faces[elbowPort.id]!;
+    expect(dist(transitionBody.faces[transitionNear.id]!.center, elbowFace.center)).toBeLessThan(1e-6);
     expect(dist(transitionBody.faces[transitionNear.id]!.center, corner)).toBeCloseTo(elbowReach, 3);
 
     // The resized leg is cut back by the elbow's reach plus the transition, so none of it is inside the elbow.
@@ -56,7 +62,7 @@ describe("a transition added next to an elbow", () => {
     // The far side of the transition carries the elbow's reach plus the transition's own length.
     expect(farTakeoff).toBeCloseTo(elbowReach + transitionBody.lengthMm, 3);
     expect(piece.cutStart).toBeCloseTo(farTakeoff, 3);
-    expect(dist(piece.start, corner)).toBeGreaterThan(elbowReach + transitionBody.lengthMm - 1);
+    expect(dist(piece.start, transitionBody.faces[transitionFar.id]!.center)).toBeLessThan(1e-6);
   });
 
 });
@@ -79,7 +85,41 @@ describe("what the offset must not change", () => {
     const near = transition.ports.find((p) => p.id === "a")!;
     const far = transition.ports.find((p) => p.id === "b")!;
     expect(dist(body.faces[near.id]!.center, near.position)).toBeLessThan(1e-6);
+    if (body.lengthMm === undefined) throw new Error("missing transition length");
     expect(body.takeoffs[far.id]).toBeCloseTo(body.lengthMm, 6);
+  });
+
+  it("lets two transitions grow away from one shared anchor without recursing", () => {
+    let model = apply(EMPTY, { type: "create_level", levelId: "lvl-1", name: "Level 1", elevationMm: 0 });
+    model = apply(model, {
+      type: "route_run", idPrefix: "R", levelId: "lvl-1", domain: "duct", size: TRUNK, elevationMm: 10 * FT, system: SA,
+      points: [{ x: 0, y: 0 }, { x: 30 * FT, y: 0 }],
+    });
+    model = apply(model, {
+      type: "route_run", idPrefix: "S", levelId: "lvl-1", domain: "duct", size: { shape: "round", diameter: 8 * IN }, elevationMm: 10 * FT, system: SA,
+      points: [{ x: 60 * FT, y: 0 }], from: { kind: "run_end", elementId: "R-s1", port: "end" },
+    });
+    const t = Object.values(model.elements).find((e): e is RunFitting => e.kind === "run_fitting" && e.fittingType === "transition")!;
+    const [a, b] = t.ports;
+    const left = model.elements["R-s1"];
+    if (!a?.link || !b?.link || left?.kind !== "run_segment") throw new Error("missing transition links");
+    const id = asElementId("reverse");
+    const reverse: RunFitting = { ...t, id, ports: [
+      { ...a, direction: b.direction, link: { elementId: t.id, port: a.id } },
+      { ...b, direction: a.direction, link: a.link },
+    ] };
+    const forward: RunFitting = { ...t, ports: [{ ...a, link: { elementId: id, port: a.id } }, b] };
+    const elements = {
+      ...model.elements,
+      [id]: reverse,
+      [t.id]: forward,
+      [left.id]: { ...left, size: b.size, links: { end: { elementId: id, port: b.id } } },
+    };
+    for (const fitting of [forward, reverse]) {
+      const body = fittingBody(elements, fitting);
+      expect(body.faces[a.id]?.center).toEqual(a.position);
+      expect(body.takeoffs[b.id]).toBe(body.lengthMm);
+    }
   });
 
   it("keeps every linked pair of ports on the same point after the resize", () => {
@@ -94,15 +134,15 @@ describe("what the offset must not change", () => {
       if (element.kind !== "run_fitting") continue;
       for (const port of element.ports) {
         if (!port.link) continue;
-        const other = model.elements[port.link.elementId];
-        if (other?.kind !== "run_fitting") continue;
-        const theirPort = other.ports.find((p) => p.id === port.link!.port);
-        if (!theirPort) continue;
+        const theirPort = portInfo(model.elements, port.link);
+        if (!theirPort) throw new Error("missing linked port");
+        expect(theirPort.link).toEqual({ elementId: element.id, port: port.id });
         expect(dist(port.position, theirPort.position)).toBeLessThan(1e-6);
         checked += 1;
       }
     }
-    expect(checked).toBeGreaterThanOrEqual(2);
+    // Two elbow-to-transition ports and the two outer connections to straight pieces.
+    expect(checked).toBe(4);
   });
 
   it("refuses a leg too short for the elbow's reach and the transition together", () => {
