@@ -63,7 +63,7 @@ describe("#1329 a pipe tee on a drain branch", () => {
     const message = refusal(withCloset(), closetLeg(24, { pipe_tee: { family: "dwv.tee" } }));
     expect(message).toMatch(/^fittings\.pipe_tee is a pressure-pipe slot/);
     expect(message).toMatch(/drain_branch_hv or fittings\.drain_branch_hh/);
-    expect(message).toMatch(/45° wye/);
+    expect(message).toMatch(/branch angle and flow direction/);
   });
 
   it("still routes the leg with its own drainage fitting when no tee is named", () => {
@@ -108,6 +108,18 @@ describe("#1329 the issue's own repro, a branch off a sloped trunk", () => {
     expect(placed.length).toBeGreaterThan(0);
     const wye = placed.find((f) => f.fittingType === "wye");
     expect(wye).toBeTruthy();
-    expect(wye?.family).toMatch(/^dwv\./);
+    expect(wye?.family).toBe("dwv.combo_wye_eighth");
+  });
+
+  it("selects the 45° wye for a branch heading upstream at 45°", () => {
+    const run = branch();
+    if (run.type !== "route_run") throw new Error("expected route_run");
+    const model = commit(slopedTrunk(), {
+      ...run,
+      from: { kind: "run_branch", segmentId: "trunk-s1", angleDeg: 45 },
+      points: [{ x: 8 * FT, y: 0 }, { x: 2 * FT, y: 6 * FT }],
+    });
+    const wye = Object.values(model.elements).find((e): e is RunFitting => e.kind === "run_fitting" && e.id.startsWith("branch") && e.fittingType === "wye");
+    expect(wye?.family).toBe("dwv.wye");
   });
 });

@@ -68,7 +68,7 @@ export function routeFittingOverrides(fittings: RouteFittings | undefined, domai
     if (gravity && domain === "pipe" && slot === "pipe_tee") {
       refuse(
         "invalid_value",
-        "fittings.pipe_tee is a pressure-pipe slot, so it would change nothing on a drain branch. Name fittings.drain_branch_hv or fittings.drain_branch_hh, or leave the slot out and the route picks its 45° wye.",
+        "fittings.pipe_tee is a pressure-pipe slot, so it would change nothing on a drain branch. Name fittings.drain_branch_hv or fittings.drain_branch_hh, or leave the slot out to match the branch angle and flow direction.",
       );
     }
     const kept = takes.includes(slot) || alias !== undefined;
